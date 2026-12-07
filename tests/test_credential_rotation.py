@@ -95,7 +95,10 @@ RUNTIME_SECRET_NAMES = {
 
 
 def _workflow() -> dict:
-    sibling = ROOT.parent / "declarative-config" / WORKFLOW_RELATIVE
+    sibling_repo = ROOT.parent / "declarative-config"
+    sibling = sibling_repo / WORKFLOW_RELATIVE
+    if sibling_repo.is_dir():
+        assert sibling.is_file(), f"missing live release manifest: {sibling}"
     path = (
         sibling
         if sibling.is_file()
@@ -446,8 +449,9 @@ def test_rotation_runbook_covers_provision_validation_revocation_and_failure():
     required = (
         "Runtime Forgejo (`FORGE_TOKEN`)",
         "Runtime S3 (`DEST_S3_*`)",
-        "Release Forgejo (`FORGEJO_TOKEN`/`GIT_AUTH_TOKEN`)",
+        "Release Forgejo (port pending)",
         "Registry (Docker Hub)",
+        "secret/ardenone-cluster/ci/registry-credentials",
         "Inventory and provision",
         "Write the managed source",
         "Propagate without reading values",
@@ -462,6 +466,7 @@ def test_rotation_runbook_covers_provision_validation_revocation_and_failure():
     )
     for phrase in required:
         assert phrase in compact, f"credential rotation contract missing: {phrase}"
+    assert "rs-manager/" not in compact
 
     assert compact.index("Inventory and provision") < compact.index("Write the managed source")
     assert compact.index("Write the managed source") < compact.index(

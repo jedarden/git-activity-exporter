@@ -158,12 +158,11 @@ def test_runtime_and_release_forgejo_credential_roles_are_documented():
         "git-activity-exporter-forge",
         "read:repository",
         "read-only repository scope",
-        "FORGEJO_TOKEN",
-        "forgejo-webhook-token",
+        "git-credentials",
         "write:repository",
         "runtime exporter is therefore read-only",
         "complete workflow and workload manifests",
-        "never referenced by the runtime Deployment",
+        "never be referenced by the runtime Deployment",
         "secretKeyRef",
     ):
         assert phrase in section, f"Forgejo credential-role contract missing: {phrase}"
@@ -234,15 +233,14 @@ def test_docker_hub_registry_credential_contract_is_documented():
     assert section, "deployment.md lost the Docker Hub registry credential contract"
     section = section.split("### ", 1)[0]
     for phrase in (
-        "docker-hub-registry",
-        "argo-workflows",
+        "registry-credentials",
+        "namespace `ci`",
         "kubernetes.io/dockerconfigjson",
         ".dockerconfigjson",
-        "/kaniko/.docker/config.json",
         "ronaldraygun/git-activity-exporter",
         "ronaldraygun/cache",
         "Read & Write",
-        "rs-manager/iad-ci/docker/build",
+        "secret/ardenone-cluster/ci/registry-credentials",
         "force-sync",
         "SecretSynced=True",
         "continueOn",
@@ -250,6 +248,7 @@ def test_docker_hub_registry_credential_contract_is_documented():
         "does not expose the PAT",
     ):
         assert phrase in section, f"Docker Hub credential contract missing: {phrase}"
+    assert "rs-manager/" not in section
 
 
 def test_plan_and_self_hosting_scope_separate_runtime_reads_from_release_writes():

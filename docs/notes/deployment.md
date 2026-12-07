@@ -1,23 +1,33 @@
 # Deployment and release workflow
 
+> **Release status, 2026-12-07:** The former `iad-ci` release pipeline is
+> retired. No git-activity-exporter release WorkflowTemplate or push route is
+> present in the ardenone-cluster `ci` lane yet. Do not start a release or
+> rotate a credential using the historical pipeline instructions below. The
+> release port must preserve the test, image smoke, self-hosting, GitOps
+> promotion, and rollout gates before this runbook becomes operational again.
+
 The exporter is released as a pinned Docker image and run as one Kubernetes
 Deployment. The application repository is the source for the code and image;
 the `declarative-config` repository is the source for the workload that runs
 it. Building an image does not deploy it: the Deployment image tag must also be
 updated in GitOps.
 
-The reference manifests are in `declarative-config`:
+The runtime manifests are in `declarative-config`:
 
-- `k8s/iad-ci/argo-workflows/git-activity-exporter-build-workflowtemplate.yml`
-  builds the image.
-- `k8s/iad-ci/argo-events/git-activity-exporter-sensor.yml` starts that
-  WorkflowTemplate for pushes to `main`.
 - `k8s/ardenone-cluster/git-activity-exporter/` contains the namespace,
   ConfigMap, Deployment, ExternalSecret, and PVC.
 
+The release port will live under `k8s/ardenone-cluster/ci/`, with its push
+route in `k8s/ardenone-cluster/argo-events/ci-generic-sensor.yml`. Neither
+the git-activity release graph nor its route exists there as of the status
+date above. The release behavior described below records the contract that
+the port must restore; it is not an executable deployment procedure yet.
+
 ## Image build and versioning
 
-The `git-activity-exporter-build` WorkflowTemplate runs these steps in order:
+The release contract requires these steps in order. The ardenone-cluster port
+must implement and verify them before release CI is enabled:
 
 1. The sensor copies the Forgejo push payload's `body.after` SHA into the
    workflow's `commit-sha` parameter. The test and version steps clone the
@@ -35,9 +45,9 @@ The `git-activity-exporter-build` WorkflowTemplate runs these steps in order:
    build source SHA, so the generated image contains the exact versioned
    source it resolved. The sensor excludes commits authored by `Argo Workflows
    CI`, so this CI write-back does not recursively start another build.
-3. Kaniko builds `Dockerfile` from the resolver's exact source SHA and pushes
-   `ronaldraygun/git-activity-exporter:<version>` to Docker Hub. The workflow
-   uses a pinned Kaniko image and the registry credential described below; it
+3. The pinned image builder builds `Dockerfile` from the resolver's exact
+   source SHA and pushes `ronaldraygun/git-activity-exporter:<version>` to
+   Docker Hub using the destination registry credential described below. It
    never publishes or references `:latest`.
 
 The Dockerfile starts from the multi-platform Python `3.12.11-slim` image at
@@ -51,10 +61,9 @@ default relative paths resolve to `/app/VERSION` and `/app/families.yaml`.
 The image's Docker healthcheck calls `/health`; the Kubernetes Deployment
 defines the authoritative cluster probes described below.
 
-The workflow passes the resolved version as a Kaniko build argument, but the
-image's embedded version comes from the `VERSION` file copied from the build
-context. Because an automatic bump is pushed before the Kaniko step, the
-source version and image tag agree. The workflow serializes releases with the
+The port must pass the resolved version as a build argument, while the image's
+embedded version comes from the `VERSION` file copied from the build context.
+The source version and image tag must agree. The port must serialize releases with the
 `git-activity-exporter-release` mutex so version write-back and promotion do
 not race one another. The resolved version and source SHA are workflow outputs
 passed to every later stage; retries do not recalculate them.
@@ -75,33 +84,34 @@ exporter and release CI:
 | Principal | Credential | Required Forgejo permission | Allowed repository actions |
 | --- | --- | --- | --- |
 | Runtime exporter Deployment | `FORGE_TOKEN` from Secret `git-activity-exporter-forge` | `read:repository` (or the provider's equivalent read-only repository scope) | Enumerate the configured owner's repositories and clone/fetch their history |
-| Release WorkflowTemplate | `FORGEJO_TOKEN` and Kaniko's equivalent `GIT_AUTH_TOKEN` from Secret `forgejo-webhook-token` in `argo-workflows` | `read:repository` plus `write:repository` (or equivalent) | Read the application, commit/push automatic `VERSION` bumps, and commit/push the GitOps image pin |
+| Release CI (port pending) | `git-credentials` supplies read access in `ci`; the write credentials for `VERSION` and GitOps promotion must be wired and verified by the dedicated release port | `read:repository` for cloning and narrowly scoped `write:repository` for each write-back | Read the application, commit/push automatic `VERSION` bumps, and commit/push the GitOps image pin |
 
 The runtime exporter is therefore read-only against source repositories even
 though it writes the generated dataset to S3. No runtime code has a commit or
-push step. The CI write-back credential is scoped only to the release
-WorkflowTemplate steps that need to clone, fetch, or push; the runtime read
-credential is never mounted in those steps. Conversely, the CI credential is
-never referenced by the runtime Deployment. The repository test suite checks
-both directions of this separation across the complete workflow and workload
-manifests, so adding a credential reference to the wrong side fails before a
-release.
+push step. The release port must scope each write credential to the steps that
+need to push; the runtime read credential must never be mounted there.
+Conversely, CI credentials must never be referenced by the runtime Deployment.
+The repository test suite must check both directions across the complete
+workflow and workload manifests before the port is enabled.
 
-Neither token is committed to Git; both are injected with `secretKeyRef` from
-their owning secret-management paths. If a deployment also runs release CI,
+No token is committed to Git; the runtime token is injected with `secretKeyRef`
+and the release port must use Secret references. If a deployment runs release CI,
 do not reuse `FORGE_TOKEN` for that workflow: granting it `write:repository`
 would violate the runtime boundary.
 
 ### Docker Hub registry credential contract
 
-The Docker Hub credential is separate from the Forgejo credential. Kaniko
-uses the Kubernetes Secret `docker-hub-registry` in the `argo-workflows`
-namespace, with type `kubernetes.io/dockerconfigjson` and key
-`.dockerconfigjson`. The WorkflowTemplate mounts that key at
-`/kaniko/.docker/config.json` only in the `docker-build` template. It is a
-Secret volume, not an environment variable, workflow parameter, command-line
-argument, or value printed into logs. `GIT_AUTH_TOKEN` remains the Forgejo
-source-clone/write-back credential; it is not Docker Hub authentication.
+The Docker Hub credential is separate from the Forgejo credential. The
+ardenone-cluster `ci` lane has Kubernetes Secret `registry-credentials` with
+type `kubernetes.io/dockerconfigjson` and key `.dockerconfigjson`.
+`declarative-config/k8s/ardenone-cluster/ci/ci-credentials-externalsecrets.yml`
+renders it from the OpenBao source
+`secret/ardenone-cluster/ci/registry-credentials` (`username` and `password`).
+The release port must use this Secret for Docker Hub push authentication and
+keep it out of workflow parameters, command-line arguments, logs, source-test
+pods, and GitOps promotion pods. The application-specific release workflow does
+not yet exist in this lane, so a synchronized Secret alone is not release
+readiness.
 
 The registry and repository contract is:
 
@@ -109,39 +119,33 @@ The registry and repository contract is:
 | --- | --- |
 | Registry namespace | Docker Hub `ronaldraygun` |
 | Image repository | `ronaldraygun/git-activity-exporter` |
-| Kaniko cache repository | `ronaldraygun/cache` |
+| Image cache repository | `ronaldraygun/cache` only if the port retains a remote cache |
 | Docker Hub credential | A PAT with `Read & Write` (push) permission for the image and cache repositories; delete/admin permission is not required |
-| Kubernetes Secret | `docker-hub-registry` in namespace `argo-workflows` |
+| Kubernetes Secret | `registry-credentials` in namespace `ci` |
 | Secret data | `.dockerconfigjson`, generated from the Docker Hub username and PAT |
 
-The Secret is generated by External Secrets from the `openbao` ClusterSecretStore;
-the source is OpenBao path `rs-manager/iad-ci/docker/build`, property `PAT`.
-The owning manifest is
-`declarative-config/k8s/iad-ci/argo-workflows/docker-hub-registry-externalsecret.yml`.
-The ExternalSecret refreshes hourly and materializes the generated Secret in
-`argo-workflows`; no Docker Hub PAT or plaintext Kubernetes Secret belongs in
-Git.
+The `openbao-v2` ExternalSecret refreshes hourly and materializes the generated
+Secret in `ci`; no Docker Hub PAT or plaintext Kubernetes Secret belongs in Git.
 
-To rotate the credential, create a replacement Docker Hub PAT with the same
-Read & Write repository permissions, write it to that OpenBao `PAT` property
-through the approved secret-management path, and then bump the ExternalSecret
-`force-sync` annotation in GitOps so the new value is fetched immediately
+To rotate the credential for the destination lane, create a replacement Docker
+Hub PAT with the same Read & Write repository permissions, write it as the
+`password` property at the destination OpenBao path through the approved
+secret-management path, and then bump the ExternalSecret `force-sync`
+annotation in GitOps so the new value is fetched immediately
 rather than waiting for the one-hour refresh. Verify `SecretSynced=True`
-without reading the Secret value, then retry the failed `docker-build` for the
-same resolved version. Revoke the old PAT after the replacement push has been
-verified. Do not put the token in a workflow parameter, log, commit, or shell
-argument.
+without reading the Secret value. Revoke the old PAT only after an authorized
+consumer has pushed and verified an image. Do not use the former credential
+source as a fallback. Do not put the token in a workflow parameter, log,
+commit, or shell argument.
 
-Registry authentication is a fail-closed release gate. If the Secret or its
-`.dockerconfigjson` key is missing, Kubernetes cannot start the Kaniko step. If
-the PAT is expired, invalid, or only read-only, Kaniko exits non-zero when the
-image or cache push is attempted. The sequential workflow has no
+Registry authentication must be a fail-closed release gate in the port. If the
+Secret or its `.dockerconfigjson` key is missing, the image build must fail; an
+invalid or read-only PAT must fail the push. The release graph must have no
 `continueOn` escape around `docker-build`, so either failure stops the run
-before `promote`; no image-pin commit is pushed to `declarative-config`, and
-the failed path does not expose the PAT. The earlier `resolve-version` step
-may already have pushed the automatic `VERSION` commit; that is the retry
-anchor and is not GitOps promotion. After rotation, retry the release using
-that same resolved version rather than manually promoting an unverified tag.
+before `promote`, leaves the GitOps image pin unchanged, and does not expose
+the PAT. A prior automatic `VERSION` commit is a retry anchor, not proof of a
+published image. After rotation, retry with that same resolved version only
+after the release graph and its later gates are live.
 
 ## Credential rotation runbook
 
@@ -158,8 +162,8 @@ shell command line.
 | --- | --- | --- |
 | Runtime Forgejo (`FORGE_TOKEN`) | Read-only token in the source secret for `git-activity-exporter-forge`, injected into the exporter Deployment | The ExternalSecret reports `SecretSynced=True`, Reloader has started the replacement pod, `/ready` returns `200`, and a new `meta.json` shows a published cycle |
 | Runtime S3 (`DEST_S3_*`) | The `dashboard-write-key` GarageKey and its generated/reflected `dashboard-s3-credentials` Secret | The operator and reflector report the replacement without exposing data, the exporter restarts, and the next cycle publishes to the intended bucket/prefix |
-| Release Forgejo (`FORGEJO_TOKEN`/`GIT_AUTH_TOKEN`) | Write-scoped token in `forgejo-webhook-token` in `argo-workflows`, consumed by the release WorkflowTemplate | A controlled release reaches the authenticated clone/write step and remains gated through the normal smoke and promotion checks |
-| Registry (Docker Hub) | Read/write PAT rendered as `.dockerconfigjson` in `docker-hub-registry` in `argo-workflows` | `SecretSynced=True`, Kaniko pushes the exact resolved image/cache, and the image smoke completes before promotion |
+| Release Forgejo (port pending) | `git-credentials` in `ci` provides read access; dedicated write credentials and their consumers must be specified by the port | A controlled release reaches the authenticated clone/write step and remains gated through the normal smoke and promotion checks |
+| Registry (Docker Hub) | Read/write PAT rendered as `.dockerconfigjson` in `registry-credentials` in `ci` | `SecretSynced=True`, the release builder pushes the exact resolved image, and image smoke completes before promotion |
 
 ### Provision, propagate, validate, revoke
 
@@ -177,13 +181,13 @@ shell command line.
    manager, not to a generated or reflected Kubernetes Secret. Runtime Forgejo
    is a new KV version at
    `ardenone-cluster/git-activity-exporter/forge` / `forgejo-token`;
-   release Forgejo is the `token` property at
-   `rs-manager/iad-ci/forgejo/ci-token`; the registry is the `PAT` property at
-   `rs-manager/iad-ci/docker/build`; runtime S3 is a replacement or update of
-   the destination GarageKey. Keep the previous version/key available until
-   every consumer has passed validation. An OpenBao update is a versioned
-   write, never a delete, so rollback remains possible without recovering a
-   value from logs or a pod.
+   release Forgejo write access awaits the dedicated port's credential mapping;
+   the registry is the `password` property at
+   `secret/ardenone-cluster/ci/registry-credentials`; runtime S3 is a
+   replacement or update of the destination GarageKey. Keep the previous
+   version/key available until every consumer has passed validation. An
+   OpenBao update is a versioned write, never a delete, so rollback remains
+   possible without recovering a value from logs or a pod.
 
 3. **Propagate without reading values.** For External Secrets, use the
    normal GitOps change to bump the resource's `force-sync` annotation when an
@@ -201,7 +205,7 @@ shell command line.
    runtime pod, then confirm a fresh published cycle and its pointer before
    revoking anything. A release Forgejo rotation is valid only when the
    release's authenticated clone/write boundary succeeds; a registry rotation
-   is valid only when Kaniko pushes the exact resolved tag and cache and the
+   is valid only when the release builder pushes the exact resolved tag and the
    smoke gate succeeds. Keep the normal ordering intact: test, resolve,
    build, smoke, promote, then rollout verification. A registry or release
    credential check must never be treated as a reason to skip a later gate.
@@ -310,7 +314,7 @@ the custom owner/mapping. The generated fixture credentials and repository are
 ephemeral; production credentials belong in Secret references as shown in
 `examples/self-hosting/kubernetes.yaml`.
 
-The release workflow runs this same profile as the `self-hosting-smoke` gate
+The release port must run this same profile as the `self-hosting-smoke` gate
 against the exact semver image produced by the preceding image-build step.
 Promotion cannot run if the non-author Forgejo/S3 cycle, pointer, or output
 object checks fail.
@@ -322,8 +326,8 @@ builds the image locally unless `SKIP_BUILD=1` is set, then runs it with
 isolated dummy Forgejo and S3 endpoints. It verifies the built image's
 `families.yaml` and `VERSION` files, the `appuser`/UID 1000 runtime identity,
 the 8080 exposed port, `/health` returning 200, and `/ready` returning 503
-before a successful cycle. The Argo WorkflowTemplate runs the same runtime
-checks against the just-built versioned image after the Kaniko step.
+before a successful cycle. The port must run the same runtime
+checks against the just-built versioned image after the image-build step.
 
 The GitOps repository's
 `scripts/test-git-activity-exporter-deployment.sh` performs the static gate
@@ -904,9 +908,11 @@ For a low-space, critical-space, or missing-volume-metrics alert:
 
 There are two related Argo paths:
 
-1. **Argo Events/Workflows in `iad-ci`** receives the configured push webhook,
-   filters for `push` on `refs/heads/main` (excluding CI write-back), runs the
-   test/version/build workflow, and publishes the versioned image.
+1. **Argo Events/Workflows in the ardenone-cluster `ci` lane** must receive the
+   configured push webhook, filter for `push` on `refs/heads/main` (excluding
+   CI write-back), run the test/version/build workflow, and publish the
+   versioned image. This application-specific route and graph are pending;
+   no release should be attempted until they are deployed and verified.
 2. **ArgoCD in the ardenone cluster** discovers the
    `k8s/ardenone-cluster/git-activity-exporter/` namespace directory through
    `manifest-appset-ardenone-cluster`. It creates the generated application
@@ -918,7 +924,7 @@ The workload directory deliberately has no additional `*-application.yml`:
 the namespace ApplicationSet owns plain manifests there. Adding a second
 Application for the same directory creates competing ArgoCD owners.
 
-The normal release sequence is therefore:
+After the release port is verified, the normal release sequence is:
 
 1. Push the application change to Forgejo `main`.
 2. Let the sensor start the WorkflowTemplate and wait for tests and the

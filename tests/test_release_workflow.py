@@ -33,7 +33,10 @@ SENSOR_RELATIVE = Path(
 
 
 def _manifest(relative_path: Path, fixture_name: str) -> dict:
-    sibling = ROOT.parent / "declarative-config" / relative_path
+    sibling_repo = ROOT.parent / "declarative-config"
+    sibling = sibling_repo / relative_path
+    if sibling_repo.is_dir():
+        assert sibling.is_file(), f"missing live release manifest: {sibling}"
     path = sibling if sibling.is_file() else FIXTURES / fixture_name
     return yaml.safe_load(path.read_text())
 
