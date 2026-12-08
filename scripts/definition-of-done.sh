@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Extraction-safe definition of done for git-activity-exporter.
 #
-# Runs from any checkout — including a clean `git archive` extraction with no
-# sibling declarative-config checkout — because the release-contract test
-# files carry their manifest contracts as committed fixtures (see the status
-# note in docs/notes/deployment.md). Live-sibling drift assertions inside the
-# suite are conditional on ../declarative-config existing and are skipped in
-# an application-only extraction by design.
+# Runs from any checkout — including a shared working tree and a clean
+# `git archive` extraction. The release-contract test files carry their
+# manifest contracts as committed fixtures (see the status note in
+# docs/notes/deployment.md), while live-sibling drift assertions are only
+# useful when the sibling checkout is the exact intended revision. Isolate the
+# test root so ambient sibling checkouts and uncommitted WIP cannot change the
+# result. In a Git checkout, archive HEAD; in an archive-only checkout, copy
+# the already extracted files.
 #
 # Scope: the release-contract and documentation surface
 # (tests/test_release_workflow.py, tests/test_credential_rotation.py,
@@ -21,7 +23,17 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-cd "$ROOT"
+
+VERIFY_ROOT=$(mktemp -d)
+trap 'rm -rf -- "$VERIFY_ROOT"' EXIT
+
+if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$ROOT" archive HEAD | tar -x -C "$VERIFY_ROOT"
+else
+    tar -C "$ROOT" -cf - . | tar -x -C "$VERIFY_ROOT"
+fi
+
+cd "$VERIFY_ROOT"
 
 ARGS=()
 for arg in "$@"; do
