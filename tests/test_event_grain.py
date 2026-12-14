@@ -233,6 +233,152 @@ def test_a_git_tree_at_the_forensic_path_is_not_treated_as_missing(tmp_path):
         )
 
 
+def _commit_checkpoint(tmp_path, files):
+    """A checkout whose .beads/checkpoint holds exactly these files."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for name, text in files.items():
+        path = tmp_path / ".beads" / "checkpoint" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".beads"], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "-c", "commit.gpgsign=false",
+         "-c", "user.name=t", "-c", "user.email=t@example.com",
+         "commit", "-q", "--no-verify", "-m", "checkpoint"], check=True)
+    return str(tmp_path)
+
+
+def _event_lines(*sequences):
+    return "".join(
+        json.dumps(_event(n, f"gitact-{n:07d}", "closed", "worker", EARLY, {"note": "caf\u00e9"}),
+                   ensure_ascii=False) + "\n"
+        for n in sequences)
+
+
+def _checkpoint(mode, texts, **manifest_changes):
+    """A published set-v2 or sharded checkpoint beside a retired forensic.jsonl."""
+    files, listed = {"forensic.jsonl": _event_lines(999)}, []
+    for text in texts:
+        data = text.encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        path = f"set/seg/{digest}.jsonl" if mode == "set-v2" else f"objects/{digest}.jsonl"
+        files[path] = text
+        listed.append({"path": path, "sha256": digest, "byte_length": len(data)})
+    manifest = {"event_count": sum(text.count("\n") for text in texts)}
+    if mode == "set-v2":
+        manifest.update(segments=listed[:-1], tail=listed[-1] if listed else None)
+    else:
+        manifest["event_shards"] = listed
+    manifest.update(manifest_changes)
+    name = "set/manifest-gen-1.json" if mode == "set-v2" else "manifests/gen-1.json"
+    files[name] = json.dumps(manifest)
+    files["current.json"] = json.dumps({
+        "mode": mode,
+        "active_root": {"path": name,
+                        "sha256": hashlib.sha256(files[name].encode()).hexdigest()},
+    })
+    return files
+
+
+def _read(mirror):
+    return beads.read_events(mirror, "set-repo", window_days=3650, timeout=60)
+
+
+@pytest.mark.parametrize("mode", ["set-v2", "sharded"])
+def test_the_current_generation_is_read_not_the_retired_forensic_file(
+        tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(beads, "BLOBS_PER_GIT_CALL", 2)
+    files = _checkpoint(mode, [_event_lines(1, 2), _event_lines(3), _event_lines(4, 5)])
+
+    events = _read(_commit_checkpoint(tmp_path, files))
+
+    assert [e["issue_id"] for e in events] == [f"gitact-{n:07d}" for n in range(1, 6)]
+
+
+@pytest.mark.parametrize("mode", ["set-v2", "sharded"])
+def test_a_checkpoint_without_events_reads_as_empty(tmp_path, mode):
+    assert _read(_commit_checkpoint(tmp_path, _checkpoint(mode, []))) == []
+
+
+def test_a_changed_event_file_fails_the_repository(tmp_path):
+    files = _checkpoint("set-v2", [_event_lines(1), _event_lines(2)])
+    changed = next(name for name in files if name.startswith("set/seg/"))
+    files[changed] = files[changed].replace("closed", "opened")
+
+    with pytest.raises(beads.ForensicParseError, match="does not match its manifest"):
+        _read(_commit_checkpoint(tmp_path, files))
+
+
+def test_a_changed_manifest_fails_the_repository(tmp_path):
+    files = _checkpoint("set-v2", [_event_lines(1)])
+    files["set/manifest-gen-1.json"] += "\n"
+
+    with pytest.raises(beads.ForensicParseError, match="manifest checksum"):
+        _read(_commit_checkpoint(tmp_path, files))
+
+
+def test_a_wrong_event_count_fails_the_repository(tmp_path):
+    files = _checkpoint("set-v2", [_event_lines(1)], event_count=2)
+
+    with pytest.raises(beads.ForensicParseError, match="event count"):
+        _read(_commit_checkpoint(tmp_path, files))
+
+
+@pytest.mark.parametrize("path", ["../../secret.jsonl", "/etc/passwd", "set/../../x", "a b/c"])
+def test_a_manifest_cannot_name_a_file_outside_the_checkpoint(tmp_path, path):
+    files = _checkpoint("set-v2", [], segments=[
+        {"path": path, "sha256": "0" * 64, "byte_length": 1}])
+
+    with pytest.raises(beads.ForensicParseError, match="invalid event file"):
+        _read(_commit_checkpoint(tmp_path, files))
+
+
+def test_a_missing_event_file_fails_the_repository(tmp_path):
+    files = _checkpoint("set-v2", [_event_lines(1)])
+    del files[next(name for name in files if name.startswith("set/seg/"))]
+
+    with pytest.raises(gitscan.GitError, match="show"):
+        _read(_commit_checkpoint(tmp_path, files))
+
+
+def test_an_unknown_checkpoint_mode_fails_the_repository(tmp_path):
+    files = {"current.json": json.dumps({"mode": "set-v3"})}
+
+    with pytest.raises(beads.ForensicParseError, match="unsupported checkpoint mode"):
+        _read(_commit_checkpoint(tmp_path, files))
+
+
+def test_one_unusable_event_is_dropped_with_a_warning_and_its_repo_kept(caplog):
+    text = _event_lines(1, 2) + json.dumps(
+        _event(3, "gitact-0000003", "updated", "system", None, {}))
+
+    events = beads.parse_events(
+        text, "fixture-repo", datetime(1999, 1, 1, tzinfo=timezone.utc))
+
+    assert len(events) == 2
+    assert "dropped 1 bead event(s) with invalid time, first at line 3" in caplog.text
+
+
+def test_an_event_from_a_store_without_an_id_is_kept():
+    event = _event(1, "gitact-0000001", "closed", "worker", EARLY, {})
+    event["event"]["origin_store_uuid"] = ""
+
+    parsed, = beads.parse_events(
+        json.dumps(event), "fixture-repo", datetime(1999, 1, 1, tzinfo=timezone.utc))
+
+    assert parsed["workspace_uuid"] == ""
+
+
+def test_sqlite_timestamps_are_utc():
+    text = json.dumps(_event(1, "gitact-0000001", "secret_quarantine_detected",
+                             "system", "2026-11-12 03:49:48", {}))
+
+    event, = beads.parse_events(
+        text, "fixture-repo", datetime(1999, 1, 1, tzinfo=timezone.utc))
+
+    assert event["ts"] == int(datetime(2026, 11, 12, 3, 49, 48, tzinfo=timezone.utc).timestamp())
+
+
 def test_unicode_line_separators_inside_json_strings_are_data():
     text = json.dumps(
         _event(1, "gitact-0000000", "created", "system", EARLY,

@@ -448,7 +448,8 @@ are noise for a chart and exactly what a per-bead timeline needs. A missing
 forensic path contributes no rows. A present but malformed, unreadable, or
 detectably truncated file, or one with duplicate event identities, contributes
 no rows from that repo: the repo fails the cycle's coverage check instead of
-publishing a valid prefix. When `current.json` is present, its record count
+publishing a valid prefix. One event with an unusable field is dropped with a
+warning instead. When `current.json` is present, its record count
 and active-root checksum must also match the complete forensic file, which
 makes truncation on a record boundary detectable
 ([data-sources.md](data-sources.md#failure-semantics)).
@@ -459,7 +460,7 @@ makes truncation on a record boundary detectable
 | `hour_utc` | string | never | joins the repository row in `hourly.parquet`; named/inferential worker rows share the same hour |
 | `repo` | string | never | the repo whose mirror carried the forensic log |
 | `family` | string | never | |
-| `workspace_uuid` | string | never (measured) | the forensic log's `origin_store_uuid`: the bead workspace the event happened in |
+| `workspace_uuid` | string | never (measured) | the forensic log's `origin_store_uuid`: the bead workspace the event happened in. Empty for events from early bead-rs stores (pdftract, SIGIL) |
 | `issue_id` | string | workspace-level events | the bead id, as bead-rs wrote it |
 | `kind` | string | never | `created`, `claimed`, `closed`, `released`, `reopened`, `updated`, `label_added`, `dependency_added`, … |
 | `actor` | string | never observed | identity bead-rs recorded for the mutation; see the attribution epoch below |

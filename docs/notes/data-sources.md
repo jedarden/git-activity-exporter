@@ -178,8 +178,9 @@ author timestamp (`%at`), not its committer timestamp. Git supplies `%at` as
 integer Unix seconds, so it is already an absolute UTC instant. For a bead,
 the source time is the forensic event object's `time` field. An offset-bearing
 ISO 8601 value is converted to its UTC instant; a decimal Unix-second value is
-interpreted as UTC. An ISO 8601 value without an offset is rejected as
-ambiguous rather than being interpreted in the exporter host's local timezone.
+interpreted as UTC, and so is SQLite's `YYYY-MM-DD HH:MM:SS`, which bead-rs
+wrote for some events. Any other value without an offset is unusable rather
+than being interpreted in the exporter host's local timezone.
 
 After normalization, both sources use the same rule: the UTC epoch seconds are
 grouped by integer division by 3,600, and the resulting hour is rendered as
@@ -267,6 +268,16 @@ extracting commits cannot establish complete coverage, so the repo is not
 partially published. Its existing mirror is kept, and the repo is listed in
 `repos_failed`/`repo_errors`; a later cycle tries again.
 
+**The current generation is the one `current.json` names.** In the `set-v2`
+and `sharded` modes, `active_root` points to a manifest that lists the files
+holding the events (`segments` plus `tail`, or `event_shards`). The exporter
+reads those and ignores any `forensic.jsonl` beside them, which is a retired
+generation. The manifest must match the SHA-256 in `current.json`, every listed
+file must match its own SHA-256 and length, and the number of records must
+equal `event_count`. A missing file, a mismatch, or an unknown mode fails the
+repo. The rest of this section describes the older monolithic mode, then rules
+common to all modes.
+
 **A missing forensic path is an empty success, but a present file is
 all-or-nothing.** The exact `.beads/checkpoint/forensic.jsonl` path is first
 looked up in the mirror's `HEAD` tree. Only a successful lookup with no entry
@@ -283,12 +294,15 @@ non-event records (`issue`, `attempt_outcome`, `provenance_receipt`, and the
 `redaction_finding`, `redaction_acknowledgment`, `redaction_receipt`,
 `redaction_epoch`, and `redaction_tombstone` objects) are ignored; a known
 non-event record without its object payload, or an unknown `record_type`, is
-malformed. Event `detail` may be any JSON value; when it is an object, a
-non-null `resulting_base_status` must be a string. Any nonblank line that is
-not valid JSON, any non-object event record, any missing or invalid
-workspace/sequence, kind, or timestamp, any wrong-typed issue or actor, and any
-repeated `(origin_store_uuid, origin_event_sequence)` pair fails the repo.
-Sequence numbers must be non-negative integers. A torn final record is
+malformed. Any nonblank line that is not valid JSON and any repeated
+`(origin_store_uuid, origin_event_sequence)` pair fails the repo.
+
+A single event that is valid JSON but unusable is dropped with a warning in the
+log, and its repo is kept. That means a missing or invalid workspace, sequence
+(a non-negative integer), kind or timestamp, a wrong-typed issue or actor, or a
+non-string `resulting_base_status`. If at least half of a repo's events are
+unusable the repo fails instead, because that is a format change rather than a
+few odd records. A torn final record is
 therefore a malformed file, and a valid prefix is never published. Integrity
 is checked for events outside the window too, so an old duplicate cannot hide
 from the current cycle.
@@ -413,10 +427,11 @@ failure is logged and left for the next cycle.
 
 ## Beads — epoch-bounded, two-thirds coverage
 
-`.beads/checkpoint/forensic.jsonl`, read straight out of the bare mirror with
-`git show HEAD:<path>`, plus `.beads/checkpoint/current.json` when that
-manifest is present. Both are git-tracked, so this needs no second data source
-and no access to any host's live SQLite store.
+The checkpoint generation that `.beads/checkpoint/current.json` names, read
+straight out of the bare mirror with `git show HEAD:<path>`: the files its
+manifest lists, or `.beads/checkpoint/forensic.jsonl` in the older monolithic
+mode. All are git-tracked, so this needs no second data source and no access to
+any host's live SQLite store.
 
 Three limits the panel must respect:
 

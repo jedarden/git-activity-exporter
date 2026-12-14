@@ -1,9 +1,13 @@
-"""Bead events, read from each mirror's checked-in forensic log.
+"""Bead events, read from each mirror's checked-in bead checkpoint.
 
-`.beads/checkpoint/forensic.jsonl` is git-tracked, so it arrives with the
-mirror -- no second data source, no bead CLI, no access to any host's live
-SQLite store. `git show HEAD:<path>` reads it straight out of a bare mirror
-(verified 2026-08-17 against NEEDLE's mirror: 4,936 records).
+`.beads/checkpoint/` is git-tracked, so it arrives with the mirror -- no
+second data source, no bead CLI, no access to any host's live SQLite store.
+`git show HEAD:<path>` reads it straight out of a bare mirror.
+
+`current.json` names the current generation. In the `set-v2` and `sharded`
+modes it points to a manifest that lists the files holding the events, and any
+`forensic.jsonl` beside it is a retired generation that must not be read. In
+the older monolithic mode `forensic.jsonl` is the current generation.
 
 THREE PROPERTIES OF THIS DATA THAT THE CHARTS MUST RESPECT.
 
@@ -25,14 +29,24 @@ THREE PROPERTIES OF THIS DATA THAT THE CHARTS MUST RESPECT.
 """
 import hashlib
 import json
+import logging
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
 from . import gitscan
 from .window import ReportingWindow, as_utc
 
-FORENSIC_PATH = ".beads/checkpoint/forensic.jsonl"
-CURRENT_PATH = ".beads/checkpoint/current.json"
+log = logging.getLogger(__name__)
+
+CHECKPOINT_ROOT = ".beads/checkpoint/"
+FORENSIC_PATH = CHECKPOINT_ROOT + "forensic.jsonl"
+CURRENT_PATH = CHECKPOINT_ROOT + "current.json"
+# A path inside the checkpoint directory, as current.json and manifests spell it.
+CHECKPOINT_FILE = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9._-]*/)+[A-Za-z0-9_][A-Za-z0-9._-]*")
+# bead-rs wrote some event times with SQLite's datetime('now'), which is UTC.
+SQLITE_UTC = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
+BLOBS_PER_GIT_CALL = 200
 NON_EVENT_RECORD_FIELDS = {
     "issue": "issue",
     "attempt_outcome": "attempt_outcome",
@@ -76,6 +90,10 @@ class ForensicParseError(ValueError):
     pass
 
 
+class _UnusableEvent(ValueError):
+    """One event that cannot be charted. It is dropped; its repo is kept."""
+
+
 def _reject_json_constant(value):
     raise ValueError(f"invalid JSON constant {value}")
 
@@ -102,18 +120,89 @@ def _read_head_blob(mirror_path: str, path: str, timeout: int) -> Optional[str]:
     )
 
 
-def _validate_forensic_manifest(text: str, manifest_text: str, repo_name: str) -> None:
+def _json_object(text: str, what: str, repo_name: str) -> dict:
     try:
-        manifest = json.loads(manifest_text, parse_constant=_reject_json_constant)
+        value = json.loads(text, parse_constant=_reject_json_constant)
     except ValueError as error:
-        raise ForensicParseError(
-            f"{repo_name}: malformed forensic checkpoint manifest"
-        ) from error
-    if not isinstance(manifest, dict):
-        raise ForensicParseError(
-            f"{repo_name}: forensic checkpoint manifest is not an object"
-        )
+        raise ForensicParseError(f"{repo_name}: malformed {what}") from error
+    if not isinstance(value, dict):
+        raise ForensicParseError(f"{repo_name}: {what} is not an object")
+    return value
 
+
+def _checked_file(entry, repo_name: str):
+    """The (path, sha256, byte_length) of one file a manifest lists."""
+    if isinstance(entry, dict):
+        path, sha256, size = (entry.get(k) for k in ("path", "sha256", "byte_length"))
+        if (
+            isinstance(path, str) and CHECKPOINT_FILE.fullmatch(path)
+            and isinstance(sha256, str)
+            and isinstance(size, int) and not isinstance(size, bool) and size >= 0
+        ):
+            return path, sha256, size
+    raise ForensicParseError(f"{repo_name}: checkpoint manifest lists an invalid event file")
+
+
+def _read_manifest_events(mirror_path: str, current: dict, repo_name: str,
+                          timeout: int) -> str:
+    """The event records of a set-v2 or sharded checkpoint, checksums verified."""
+    root = current.get("active_root")
+    path = root.get("path") if isinstance(root, dict) else None
+    if not isinstance(path, str) or not CHECKPOINT_FILE.fullmatch(path):
+        raise ForensicParseError(
+            f"{repo_name}: forensic checkpoint manifest has invalid active_root"
+        )
+    manifest_text = _read_head_blob(mirror_path, CHECKPOINT_ROOT + path, timeout)
+    if manifest_text is None:
+        raise ForensicParseError(f"{repo_name}: checkpoint manifest {path} is missing")
+    if hashlib.sha256(manifest_text.encode("utf-8")).hexdigest() != root.get("sha256"):
+        raise ForensicParseError(
+            f"{repo_name}: checkpoint manifest checksum does not match current.json"
+        )
+    manifest = _json_object(manifest_text, "checkpoint manifest", repo_name)
+
+    if current.get("mode") == "sharded":
+        listed = manifest.get("event_shards")
+    else:
+        listed = manifest.get("segments")
+        if isinstance(listed, list) and manifest.get("tail") is not None:
+            listed = [*listed, manifest["tail"]]
+    if not isinstance(listed, list):
+        raise ForensicParseError(f"{repo_name}: checkpoint manifest lists no event files")
+    files = [_checked_file(entry, repo_name) for entry in listed]
+
+    texts = []
+    for start in range(0, len(files), BLOBS_PER_GIT_CALL):
+        batch = files[start:start + BLOBS_PER_GIT_CALL]
+        # One git call prints the files one after another; the manifest's byte
+        # lengths separate them again and the checksums prove the split.
+        content = gitscan._run(
+            ["git", "-C", mirror_path, "show",
+             *(f"HEAD:{CHECKPOINT_ROOT}{path}" for path, _, _ in batch)], timeout
+        ).encode("utf-8")
+        offset = 0
+        for path, sha256, size in batch:
+            data = content[offset:offset + size]
+            offset += size
+            if hashlib.sha256(data).hexdigest() != sha256:
+                raise ForensicParseError(
+                    f"{repo_name}: checkpoint event file {path} does not match its manifest"
+                )
+            texts.append(data.decode("utf-8"))
+        if offset != len(content):
+            raise ForensicParseError(
+                f"{repo_name}: checkpoint event files are longer than their manifest states"
+            )
+
+    text = "\n".join(texts)
+    if sum(1 for line in text.split("\n") if line.strip()) != manifest.get("event_count"):
+        raise ForensicParseError(
+            f"{repo_name}: event count does not match checkpoint manifest"
+        )
+    return text
+
+
+def _validate_forensic_manifest(text: str, manifest: dict, repo_name: str) -> None:
     active_root = manifest.get("active_root")
     total_records = manifest.get("total_record_count")
     if not isinstance(active_root, dict) or not isinstance(active_root.get("sha256"), str):
@@ -139,7 +228,7 @@ def _validate_forensic_manifest(text: str, manifest_text: str, repo_name: str) -
 
 def read_events(mirror_path: str, repo_name: str, window_days: int, timeout: int,
                 reporting_window: Optional[ReportingWindow] = None):
-    """Bead events in the window, or [] if this repo has no forensic log.
+    """Bead events in the window, or [] if this repo has no bead checkpoint.
 
     Only 64 of 97 repos that committed in the last 30 days carry one
     (measured 2026-08-17), so absence is the normal case for a third of the
@@ -153,13 +242,23 @@ def read_events(mirror_path: str, repo_name: str, window_days: int, timeout: int
         reporting_window = ReportingWindow.from_anchor(
             datetime.now(timezone.utc), window_days
         )
-    text = _read_head_blob(mirror_path, FORENSIC_PATH, timeout)
-    if text is None:
-        return []
+    current = None
+    current_text = _read_head_blob(mirror_path, CURRENT_PATH, timeout)
+    if current_text is not None:
+        current = _json_object(current_text, "forensic checkpoint manifest", repo_name)
 
-    manifest_text = _read_head_blob(mirror_path, CURRENT_PATH, timeout)
-    if manifest_text is not None:
-        _validate_forensic_manifest(text, manifest_text, repo_name)
+    if current is not None and current.get("mode") not in (None, "monolithic"):
+        if current["mode"] not in ("set-v2", "sharded"):
+            raise ForensicParseError(
+                f"{repo_name}: unsupported checkpoint mode {current['mode']!r}"
+            )
+        text = _read_manifest_events(mirror_path, current, repo_name, timeout)
+    else:
+        text = _read_head_blob(mirror_path, FORENSIC_PATH, timeout)
+        if text is None:
+            return []
+        if current is not None:
+            _validate_forensic_manifest(text, current, repo_name)
 
     return parse_events(
         text, repo_name, reporting_window.start, window_end=reporting_window.end
@@ -167,6 +266,8 @@ def read_events(mirror_path: str, repo_name: str, window_days: int, timeout: int
 
 
 def _event_timestamp(raw_time: str) -> datetime:
+    if SQLITE_UTC.fullmatch(raw_time):
+        return datetime.fromisoformat(raw_time).replace(tzinfo=timezone.utc)
     if raw_time.isascii() and raw_time.isdecimal():
         return datetime.fromtimestamp(int(raw_time), timezone.utc)
     return datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
@@ -191,6 +292,7 @@ def parse_events(text: str, repo_name: str, cutoff: datetime,
 
     events = []
     seen = set()
+    unusable = {}
     for line_number, line in enumerate(text.split("\n"), start=1):
         if not line.strip():
             continue
@@ -217,85 +319,85 @@ def parse_events(text: str, repo_name: str, cutoff: datetime,
                 )
             continue
 
-        event = record.get("event")
-        if not isinstance(event, dict):
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} is not an object"
-            )
+        try:
+            event = _parse_event(record.get("event"), reporting_window)
+        except _UnusableEvent as error:
+            reason = str(error)
+            count, first_line = unusable.get(reason, (0, line_number))
+            unusable[reason] = (count + 1, first_line)
+            continue
 
-        workspace = event.get("origin_store_uuid")
-        sequence = event.get("origin_event_sequence")
-        issue_id = event.get("issue_id")
-        kind = event.get("kind")
-        raw_time = event.get("time")
-        actor = event.get("actor")
-        detail = event.get("detail")
-
-        if not isinstance(workspace, str) or not workspace:
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} has invalid origin_store_uuid"
-            )
-        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} has invalid origin_event_sequence"
-            )
-        if issue_id is not None and not isinstance(issue_id, str):
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} has invalid issue_id"
-            )
-        if not isinstance(kind, str) or not kind:
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} has invalid kind"
-            )
-        if not isinstance(raw_time, str) or not raw_time:
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} has invalid time"
-            )
-        if actor is not None and not isinstance(actor, str):
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} has invalid actor"
-            )
-        stated_status = detail.get("resulting_base_status") if isinstance(detail, dict) else None
-        if stated_status is not None and not isinstance(stated_status, str):
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} has invalid resulting_base_status"
-            )
-
-        identity = (workspace, sequence)
+        identity = event.pop("identity")
         if identity in seen:
             raise ForensicParseError(
                 f"{repo_name}: duplicate forensic event identity at line {line_number}"
             )
         seen.add(identity)
+        if event.pop("in_window"):
+            events.append({"repo": repo_name, **event})
 
-        try:
-            ts = _event_timestamp(raw_time)
-        except (OSError, OverflowError, ValueError) as error:
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} has invalid time"
-            ) from error
-        resulting_status = _resulting_status(kind, detail)
-
-        try:
-            in_window = reporting_window.contains(ts)
-        except (TypeError, ValueError) as error:
-            raise ForensicParseError(
-                f"{repo_name}: forensic event at line {line_number} has invalid time"
-            ) from error
-        if not in_window:
-            continue
-
-        events.append({
-            "repo": repo_name,
-            "ts": int(ts.timestamp()),
-            "workspace_uuid": workspace,
-            "issue_id": issue_id,
-            "kind": kind,
-            "actor": actor,
-            "resulting_status": resulting_status,
-        })
-
+    dropped = sum(count for count, _ in unusable.values())
+    if dropped and dropped >= len(seen):
+        # Not a few odd records: the format changed or the file is damaged.
+        reason, (_, first_line) = max(unusable.items(), key=lambda item: item[1][0])
+        raise ForensicParseError(
+            f"{repo_name}: {dropped} of {dropped + len(seen)} events are unusable; "
+            f"forensic event at line {first_line} has {reason}"
+        )
+    for reason, (count, first_line) in sorted(unusable.items()):
+        log.warning(
+            "repo %s: dropped %d bead event(s) with %s, first at line %d",
+            repo_name, count, reason, first_line,
+        )
     return events
+
+
+def _parse_event(event, reporting_window: ReportingWindow) -> dict:
+    """One published event row, plus its `identity` and `in_window`."""
+    if not isinstance(event, dict):
+        raise _UnusableEvent("no event object")
+
+    workspace = event.get("origin_store_uuid")
+    sequence = event.get("origin_event_sequence")
+    issue_id = event.get("issue_id")
+    kind = event.get("kind")
+    raw_time = event.get("time")
+    actor = event.get("actor")
+    detail = event.get("detail")
+
+    # Early bead-rs stores left this empty: the event is real, so it is kept.
+    if not isinstance(workspace, str):
+        raise _UnusableEvent("invalid origin_store_uuid")
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+        raise _UnusableEvent("invalid origin_event_sequence")
+    if issue_id is not None and not isinstance(issue_id, str):
+        raise _UnusableEvent("invalid issue_id")
+    if not isinstance(kind, str) or not kind:
+        raise _UnusableEvent("invalid kind")
+    if not isinstance(raw_time, str) or not raw_time:
+        raise _UnusableEvent("invalid time")
+    if actor is not None and not isinstance(actor, str):
+        raise _UnusableEvent("invalid actor")
+    stated_status = detail.get("resulting_base_status") if isinstance(detail, dict) else None
+    if stated_status is not None and not isinstance(stated_status, str):
+        raise _UnusableEvent("invalid resulting_base_status")
+
+    try:
+        ts = _event_timestamp(raw_time)
+        in_window = reporting_window.contains(ts)
+    except (OSError, OverflowError, TypeError, ValueError) as error:
+        raise _UnusableEvent("invalid time") from error
+
+    return {
+        "identity": (workspace, sequence),
+        "in_window": in_window,
+        "ts": int(ts.timestamp()),
+        "workspace_uuid": workspace,
+        "issue_id": issue_id,
+        "kind": kind,
+        "actor": actor,
+        "resulting_status": _resulting_status(kind, detail),
+    }
 
 
 def _resulting_status(kind, detail):
