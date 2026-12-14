@@ -175,8 +175,9 @@ docker push "$IMAGE"
 ```
 
 The committed Compose fixture, Kubernetes example, and release references in
-this guide are checked against `VERSION`. Run the check after changing the
-version, or use its write mode to update those references together:
+this guide must name one version, and never one newer than `VERSION`. CI bumps
+`VERSION` by itself after a source push, so they may trail it. Use the check's
+write mode to bring them up to date together:
 
 ```bash
 python scripts/check-release-drift.py --write

@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,12 @@ def _copy_release_files(root: Path) -> None:
             shutil.copy2(source, destination)
 
 
+def _example_version() -> str:
+    """The version the committed examples name; it may trail VERSION."""
+    text = (ROOT / "examples" / "self-hosting" / "kubernetes.yaml").read_text()
+    return re.search(r"git-activity-exporter:([0-9.]+)", text).group(1)
+
+
 def _run(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(CHECK), "--root", str(root), *arguments],
@@ -50,28 +57,50 @@ def test_release_drift_check_passes_for_committed_self_hosting_references():
     result = _run(ROOT)
 
     assert result.returncode == 0, result.stderr
-    assert "release image references and reproducibility pins match VERSION" in result.stdout
+    assert "release image references and reproducibility pins are consistent with VERSION" in result.stdout
 
 
-def test_release_drift_check_rejects_stale_version_and_can_rewrite_it(tmp_path):
+def test_release_drift_check_accepts_examples_behind_an_automatic_bump(tmp_path):
+    # CI bumps VERSION alone after a source push; the next push must still pass.
     _copy_release_files(tmp_path)
     (tmp_path / "VERSION").write_text("9.9.9\n")
+
+    result = _run(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_release_drift_check_rejects_examples_newer_than_version(tmp_path):
+    _copy_release_files(tmp_path)
+    (tmp_path / "VERSION").write_text("0.0.1\n")
+
+    result = _run(tmp_path)
+
+    assert result.returncode == 1
+    assert "is newer than VERSION '0.0.1'" in result.stderr
+
+
+def test_release_drift_check_rejects_disagreeing_examples_and_can_rewrite_them(tmp_path):
+    _copy_release_files(tmp_path)
+    (tmp_path / "VERSION").write_text("9.9.9\n")
+    guide = tmp_path / "docs" / "self-hosting.md"
+    guide.write_text(guide.read_text().replace(_example_version(), "9.9.8"))
 
     stale = _run(tmp_path)
 
     assert stale.returncode == 1
-    assert "does not match VERSION '9.9.9'" in stale.stderr
+    assert "does not match the other examples" in stale.stderr
 
     rewritten = _run(tmp_path, "--write")
 
     assert rewritten.returncode == 0, rewritten.stderr
     assert "updated examples/self-hosting/compose.yaml" in rewritten.stdout
-    assert "match VERSION 9.9.9" in rewritten.stdout
+    assert "consistent with VERSION 9.9.9" in rewritten.stdout
 
 
 def test_release_drift_check_rejects_latest_in_compose_image(tmp_path):
     _copy_release_files(tmp_path)
-    version = (tmp_path / "VERSION").read_text().strip()
+    version = _example_version()
     compose = tmp_path / "examples" / "self-hosting" / "compose.yaml"
     compose.write_text(
         compose.read_text().replace(f":{version}" + "}", ":latest}"),
@@ -118,7 +147,7 @@ def test_release_drift_check_rejects_unpinned_images(
 ):
     _copy_release_files(tmp_path)
     path = tmp_path / relative_path
-    old = old.format(version=(ROOT / "VERSION").read_text().strip())
+    old = old.format(version=_example_version())
     path.write_text(path.read_text().replace(old, new))
 
     result = _run(tmp_path)

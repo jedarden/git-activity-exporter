@@ -1,11 +1,18 @@
 # Deployment and release workflow
 
-> **Release status, 2026-12-07:** The former `iad-ci` release pipeline is
-> retired. No git-activity-exporter release WorkflowTemplate or push route is
-> present in the ardenone-cluster `ci` lane yet. Do not start a release or
-> rotate a credential using the historical pipeline instructions below. The
-> release port must preserve the test, image smoke, self-hosting, GitOps
-> promotion, and rollout gates before this runbook becomes operational again.
+> **Release status, 2026-12-13:** Releases run on the ardenone-cluster `ci`
+> lane. A push to `main` starts the `git-activity-exporter` trigger in
+> `k8s/ardenone-cluster/argo-events/ci-generic-sensor.yml`, which submits the
+> shared `container-image-release` WorkflowTemplate: full test suite in a clean
+> clone without credentials, `VERSION` bump, image build, a check of the pushed
+> image in a fresh pod, then the image pin in `declarative-config`. Pushes that
+> change only `.beads/`, `docs/` or Markdown do not release.
+>
+> Two gates of the old pipeline do not run there: the Compose self-hosting
+> smoke (the lane has no Docker daemon; run `scripts/smoke-self-hosting.sh`
+> locally) and `verify-rollout` (check the ArgoCD application instead). The
+> step-by-step text below still describes the retired pipeline where it differs
+> from this note.
 
 The exporter is released as a pinned Docker image and run as one Kubernetes
 Deployment. The application repository is the source for the code and image;
@@ -18,11 +25,8 @@ The runtime manifests are in `declarative-config`:
 - `k8s/ardenone-cluster/git-activity-exporter/` contains the namespace,
   ConfigMap, Deployment, ExternalSecret, and PVC.
 
-The release port will live under `k8s/ardenone-cluster/ci/`, with its push
-route in `k8s/ardenone-cluster/argo-events/ci-generic-sensor.yml`. Neither
-the git-activity release graph nor its route exists there as of the status
-date above. The release behavior described below records the contract that
-the port must restore; it is not an executable deployment procedure yet.
+The release template is
+`k8s/ardenone-cluster/ci/container-image-release-workflowtemplate.yml`.
 
 ## Image build and versioning
 
@@ -289,8 +293,9 @@ The profile makes every reuser-specific input visible:
   `ReadWriteOnce` 20Gi PVC in Kubernetes); and
 - a semver-pinned exporter image (`ronaldraygun/git-activity-exporter:0.1.56`).
 
-The repository's release-drift check compares these committed image
-references with `VERSION`, rejects mutable `:latest` or untagged references,
+The repository's release-drift check requires these committed image
+references to agree on one version no newer than `VERSION` (they may trail an
+automatic bump), rejects mutable `:latest` or untagged references,
 and covers the Dockerfile, release WorkflowTemplate fixture, Kubernetes
 manifests, and examples. It runs as part of the test gate and can also update
 the versioned references after an intentional version bump:

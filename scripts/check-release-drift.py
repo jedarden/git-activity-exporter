@@ -2,8 +2,10 @@
 """Validate release image, dependency, and base-image reproducibility.
 
 The release workflow treats VERSION as the source of truth for the published
-image. The self-hosting examples are committed documentation and fixtures, so
-their literal image tags must move with that source version as well. Every
+image. The self-hosting examples are committed documentation and fixtures. CI
+bumps VERSION on its own after a source push, so their literal image tags may
+trail it, but they must all name the same version and never one newer than
+VERSION (an image that does not exist yet). Every
 image in the release manifests also needs an explicit non-latest tag or digest.
 Runtime and development Python dependencies must use exact ``==`` pins, and
 every Dockerfile base image must use a content digest.
@@ -68,8 +70,13 @@ def _read_version(root: Path) -> str:
     return version
 
 
+def _semver_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
 def _check_versioned_files(root: Path, version: str) -> list[str]:
     errors: list[str] = []
+    example_version: str | None = None
     for relative_path in VERSIONED_FILES:
         path = root / relative_path
         if not path.is_file():
@@ -83,11 +90,22 @@ def _check_versioned_files(root: Path, version: str) -> list[str]:
             continue
         for match in matches:
             tag = match.group("tag")
-            if tag != version:
-                line = _line_number(text, match.start())
+            line = _line_number(text, match.start())
+            if not SEMVER.fullmatch(tag):
+                errors.append(
+                    f"{relative_path}:{line}: image tag {tag!r} is not a semver"
+                )
+            elif _semver_key(tag) > _semver_key(version):
+                errors.append(
+                    f"{relative_path}:{line}: image tag {tag!r} is newer than "
+                    f"VERSION {version!r}"
+                )
+            elif example_version is None:
+                example_version = tag
+            elif tag != example_version:
                 errors.append(
                     f"{relative_path}:{line}: image tag {tag!r} does not match "
-                    f"VERSION {version!r}"
+                    f"the other examples ({example_version!r})"
                 )
     return errors
 
@@ -321,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         "release image references and reproducibility pins "
-        f"match VERSION {version}"
+        f"are consistent with VERSION {version}"
     )
     return 0
 
